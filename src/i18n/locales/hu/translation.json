@@ -814,6 +814,14 @@
         "label": "Némítás felvétel közben",
         "description": "A rendszerhang némítása a felvétel alatt"
       },
+      "muteImmediately": {
+        "label": "Azonnali némítás",
+        "description": "Némítás már a felvétel indításakor, nem csak az indító hangjelzés után, így nem kerül háttérhang a felvételbe. Az indító hangjelzés ilyenkor elmarad."
+      },
+      "pauseWhileRecording": {
+        "label": "Média szüneteltetése felvétel közben",
+        "description": "A lejátszott média, például egy YouTube-videó szüneteltetése a felvétel alatt, majd folytatása utána (Windows, Linux)."
+      },
       "appendTrailingSpace": {
         "label": "Záró szóköz hozzáfűzése",
         "description": "Szóköz hozzáadása a beillesztett átirat után"
