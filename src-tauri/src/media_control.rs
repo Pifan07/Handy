@@ -1,12 +1,19 @@
 //! Pauses media playback (e.g. a YouTube video) while recording and resumes
-//! it afterwards. Based on the approach in cjpais/Handy#1028; only Windows has
-//! a backend, other platforms do nothing.
+//! it afterwards. Based on the approach in cjpais/Handy#1028; Windows and
+//! Linux have a backend, other platforms do nothing.
 
 use crate::managers::audio::AudioRecordingManager;
 use crate::settings::get_settings;
 use log::{debug, info, warn};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 use tauri::{AppHandle, Manager};
+
+/// How long to wait for the OS media service. It can stop answering (seen with
+/// Windows' media session manager after long uptimes); waiting forever would
+/// leave a stuck thread behind on every recording.
+const BACKEND_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A media session Handy paused: its source app id plus the current title, so
 /// that another tab of the same browser that the user paused is not resumed.
@@ -34,6 +41,10 @@ struct SessionState {
 pub struct MediaControlManager {
     state: Mutex<SessionState>,
     backend: Arc<dyn MediaControlBackend>,
+    /// True while a backend call is running, including one that timed out and
+    /// still hangs, so a wedged media service costs at most one thread.
+    backend_busy: Arc<AtomicBool>,
+    timeout: Duration,
 }
 
 impl MediaControlManager {
@@ -41,14 +52,73 @@ impl MediaControlManager {
         Self {
             state: Mutex::new(SessionState::default()),
             backend: Arc::new(PlatformBackend),
+            backend_busy: Arc::new(AtomicBool::new(false)),
+            timeout: BACKEND_TIMEOUT,
         }
     }
 
     #[cfg(test)]
-    fn with_backend(backend: Arc<dyn MediaControlBackend>) -> Self {
+    fn with_backend(backend: Arc<dyn MediaControlBackend>, timeout: Duration) -> Self {
         Self {
             state: Mutex::new(SessionState::default()),
             backend,
+            backend_busy: Arc::new(AtomicBool::new(false)),
+            timeout,
+        }
+    }
+
+    /// Runs a backend call on its own thread and waits at most `timeout`.
+    /// If the call answers only after we gave up, `abandoned` gets its result,
+    /// e.g. to resume media that a late pause did stop after all.
+    fn run_backend<T, Op, Abandoned>(&self, op: Op, abandoned: Abandoned) -> Result<T, String>
+    where
+        T: Send + 'static,
+        Op: FnOnce(&dyn MediaControlBackend) -> Result<T, String> + Send + 'static,
+        Abandoned: FnOnce(&dyn MediaControlBackend, T) + Send + 'static,
+    {
+        if self.backend_busy.swap(true, Ordering::AcqRel) {
+            return Err("the media service has not answered an earlier request yet".into());
+        }
+
+        let backend = Arc::clone(&self.backend);
+        let busy = Arc::clone(&self.backend_busy);
+        let (tx, rx) = mpsc::channel();
+        // The sender sits behind a lock so that a result arriving right as we
+        // give up is either received below or handed to `abandoned`, never lost.
+        let slot = Arc::new(Mutex::new(Some(tx)));
+        let thread_slot = Arc::clone(&slot);
+        std::thread::spawn(move || {
+            let result = op(backend.as_ref());
+            // Free the backend before handing the result over, so the caller
+            // can make its next call (e.g. resume a stale pause) right away.
+            busy.store(false, Ordering::Release);
+            let late = {
+                let guard = thread_slot.lock().unwrap();
+                match guard.as_ref() {
+                    Some(tx) => {
+                        let _ = tx.send(result);
+                        None
+                    }
+                    None => Some(result),
+                }
+            };
+            if let Some(Ok(value)) = late {
+                abandoned(backend.as_ref(), value);
+            }
+        });
+
+        match rx.recv_timeout(self.timeout) {
+            Ok(result) => result,
+            Err(_) => {
+                slot.lock().unwrap().take();
+                if let Ok(result) = rx.try_recv() {
+                    return result;
+                }
+                Err(format!(
+                    "the media service did not answer within {} ms",
+                    self.timeout.as_millis()
+                ))
+            }
         }
     }
 
@@ -83,7 +153,17 @@ impl MediaControlManager {
             state.generation
         };
 
-        let result = self.backend.pause_all();
+        // A pause that lands after the timeout was not recorded as paused, so
+        // undo it right away instead of leaving the video stopped.
+        let result = self.run_backend(
+            |backend| backend.pause_all(),
+            |backend, late: Vec<PausedSession>| {
+                if !late.is_empty() {
+                    warn!("Media pause answered after the timeout; resuming it again");
+                    let _ = backend.resume(&late);
+                }
+            },
+        );
         let mut state = self.state.lock().unwrap();
 
         if state.generation != generation {
@@ -93,7 +173,7 @@ impl MediaControlManager {
             drop(state);
             if let (true, Ok(sessions)) = (resume, result) {
                 if !sessions.is_empty() {
-                    if let Err(err) = self.backend.resume(&sessions) {
+                    if let Err(err) = self.resume_sessions(sessions) {
                         warn!("Failed to resume media after a stale pause: {err}");
                     }
                 }
@@ -125,10 +205,16 @@ impl MediaControlManager {
             return;
         }
 
-        match self.backend.resume(&paused) {
-            Ok(()) => info!("Resumed {} media session(s) after recording", paused.len()),
+        let count = paused.len();
+        match self.resume_sessions(paused) {
+            Ok(()) => info!("Resumed {count} media session(s) after recording"),
             Err(err) => warn!("Failed to resume media after recording: {err}"),
         }
+    }
+
+    fn resume_sessions(&self, sessions: Vec<PausedSession>) -> Result<(), String> {
+        // A resume that lands late has already done its job; nothing to undo.
+        self.run_backend(move |backend| backend.resume(&sessions), |_, ()| {})
     }
 }
 
@@ -512,7 +598,7 @@ mod tests {
     #[test]
     fn disabled_or_not_recording_does_nothing() {
         let backend = TestBackend::new(video(), None);
-        let manager = MediaControlManager::with_backend(backend.clone());
+        let manager = MediaControlManager::with_backend(backend.clone(), Duration::from_secs(2));
         manager.pause_inner(false, true);
         manager.pause_inner(true, false);
         assert_eq!(backend.pause_calls.load(Ordering::SeqCst), 0);
@@ -521,7 +607,7 @@ mod tests {
     #[test]
     fn pauses_once_and_resumes_once() {
         let backend = TestBackend::new(video(), None);
-        let manager = MediaControlManager::with_backend(backend.clone());
+        let manager = MediaControlManager::with_backend(backend.clone(), Duration::from_secs(2));
         manager.pause_inner(true, true);
         manager.pause_inner(true, true);
         manager.resume_inner();
@@ -533,7 +619,7 @@ mod tests {
     #[test]
     fn nothing_paused_means_nothing_resumed() {
         let backend = TestBackend::new(Vec::new(), None);
-        let manager = MediaControlManager::with_backend(backend.clone());
+        let manager = MediaControlManager::with_backend(backend.clone(), Duration::from_secs(2));
         manager.pause_inner(true, true);
         manager.resume_inner();
         assert_eq!(backend.resume_calls.load(Ordering::SeqCst), 0);
@@ -542,7 +628,10 @@ mod tests {
     #[test]
     fn pause_that_lands_after_stop_is_resumed() {
         let backend = TestBackend::new(video(), Some(Duration::from_millis(100)));
-        let manager = Arc::new(MediaControlManager::with_backend(backend.clone()));
+        let manager = Arc::new(MediaControlManager::with_backend(
+            backend.clone(),
+            Duration::from_secs(2),
+        ));
         let pausing = Arc::clone(&manager);
         let handle = std::thread::spawn(move || pausing.pause_inner(true, true));
         while backend.pause_calls.load(Ordering::SeqCst) == 0 {
@@ -552,5 +641,34 @@ mod tests {
         handle.join().unwrap();
         manager.resume_inner();
         assert_eq!(backend.resume_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn pause_that_times_out_is_undone_when_it_lands() {
+        let backend = TestBackend::new(video(), Some(Duration::from_millis(300)));
+        let manager =
+            MediaControlManager::with_backend(backend.clone(), Duration::from_millis(50));
+        manager.pause_inner(true, true);
+        // Gave up waiting: nothing is recorded as paused, so stop resumes nothing.
+        manager.resume_inner();
+        assert_eq!(backend.resume_calls.load(Ordering::SeqCst), 0);
+        // The late pause is undone by the backend thread itself.
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(backend.resume_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn hanging_backend_is_not_called_again_until_it_answers() {
+        let backend = TestBackend::new(video(), Some(Duration::from_millis(500)));
+        let manager =
+            MediaControlManager::with_backend(backend.clone(), Duration::from_millis(50));
+        manager.pause_inner(true, true);
+        manager.resume_inner();
+        manager.pause_inner(true, true);
+        assert_eq!(backend.pause_calls.load(Ordering::SeqCst), 1);
+        std::thread::sleep(Duration::from_millis(800));
+        manager.resume_inner();
+        manager.pause_inner(true, true);
+        assert_eq!(backend.pause_calls.load(Ordering::SeqCst), 2);
     }
 }
